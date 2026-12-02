@@ -66,7 +66,7 @@ Pass any `IEncryptor` implementation to encrypt log output at write time:
 
 ```csharp
 IEncryptor encryptor = new MyAesEncryptor(key, iv);
-using var logger = new Logger("secure.log", encryptor);
+using var logger = new Logger("secure.log", "my-key", encryptor);
 
 logger.Info("This line will be encrypted on disk");
 ```
@@ -82,7 +82,7 @@ Implement `IEncryptor` with any encryption strategy — AES, RSA, or a custom sc
 logger.Flush();
 await logger.FlushAsync();
 
-// Dispose when done — releases file handles cleanly
+// Dispose when done — writes any messages still queued, then stops the background writer
 logger.Dispose();
 
 // Or use 'using' for automatic disposal
@@ -91,6 +91,8 @@ using (var logger = new Logger("app.log"))
     logger.Info("This block disposes the logger automatically on exit");
 }
 ```
+
+`Flush()` and `FlushAsync()` return once every message logged before the call has been written. `Dispose()` does the same before stopping the writer, so nothing logged before it is lost. Calling `Dispose()` more than once is safe, and messages logged after disposal are ignored.
 
 ---
 
