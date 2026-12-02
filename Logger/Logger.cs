@@ -22,6 +22,7 @@ public class Logger : IDisposable
     private readonly Task WorkerTask;
     private readonly CancellationTokenSource Cts = new();
     private readonly SemaphoreSlim FileSemaphore = new(1, 1);
+    private int Disposed;
 
     public Logger(string Path, string Key = "", IEncryptor? Encryptor = null)
     {
@@ -69,49 +70,65 @@ public class Logger : IDisposable
     {
         while (!Cts.IsCancellationRequested)
         {
-            while (LogQueue.TryDequeue(out string? message))
+            await WriteQueuedMessagesAsync();
+            await Task.Delay(10, Cts.Token).ContinueWith(_ => { });
+        }
+        // Dispose() cancels the loop; write anything still queued before the worker exits.
+        await WriteQueuedMessagesAsync();
+    }
+
+    private async Task WriteQueuedMessagesAsync()
+    {
+        while (true)
+        {
+            // Hold the semaphore from dequeue until the write finishes, so Flush() can't
+            // see an empty queue while a message has been taken but not yet written.
+            await FileSemaphore.WaitAsync();
+            try
             {
+                if (!LogQueue.TryDequeue(out string? message))
+                    return;
                 string Timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
                 string FullMessage = $"[{Timestamp}] {message}{Environment.NewLine}";
                 try
                 {
-                    await FileSemaphore.WaitAsync(Cts.Token);
                     if (Encryptor != null)
                     {
                         byte[] EncryptedData = Encryptor.EncryptString(FullMessage, EncryptionKey);
                         await using FileStream fs = new(FilePath, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, true);
-                        await fs.WriteAsync(EncryptedData, 0, EncryptedData.Length, Cts.Token);
+                        await fs.WriteAsync(EncryptedData, 0, EncryptedData.Length);
                     }
                     else
-                        await File.AppendAllTextAsync(FilePath, FullMessage, Encoding.UTF8, Cts.Token);
+                        await File.AppendAllTextAsync(FilePath, FullMessage, Encoding.UTF8);
                 }
                 catch { }
-                finally { FileSemaphore.Release(); }
             }
-            await Task.Delay(10, Cts.Token).ContinueWith(_ => { });
+            finally { FileSemaphore.Release(); }
         }
     }
 
     public async Task FlushAsync()
     {
-        while (!LogQueue.IsEmpty)
+        while (!LogQueue.IsEmpty && !WorkerTask.IsCompleted)
             await Task.Delay(5);
+        if (Volatile.Read(ref Disposed) != 0) return;
         await FileSemaphore.WaitAsync();
         FileSemaphore.Release();
     }
 
     public void Flush()
     {
-        while (!LogQueue.IsEmpty)
+        while (!LogQueue.IsEmpty && !WorkerTask.IsCompleted)
             Thread.Sleep(5);
+        if (Volatile.Read(ref Disposed) != 0) return;
         FileSemaphore.Wait();
         FileSemaphore.Release();
     }
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref Disposed, 1) != 0) return;
         Cts.Cancel();
-        Flush();
         WorkerTask.Wait();
         Cts.Dispose();
         FileSemaphore.Dispose();
